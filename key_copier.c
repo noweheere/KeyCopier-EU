@@ -332,7 +332,12 @@ static void key_copier_draw_cisa(Canvas* canvas, KeyCopierModel* model, FuriStri
     canvas_draw_line(canvas, 0, 62, end_x, 62);
     canvas_draw_line(canvas, end_x, 62, tip_x, tip_y);
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, fmt->format_name);
+    uint16_t label_w = canvas_string_width(canvas, fmt->format_name);
+    if(selected_x + 4 >= (int)(127 - label_w) && selected_x > (int)(label_w + 4)) {
+        canvas_draw_str_aligned(canvas, 2, 1, AlignLeft, AlignTop, fmt->format_name);
+    } else {
+        canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, fmt->format_name);
+    }
 }
 
 static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
@@ -593,8 +598,13 @@ static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
     canvas_draw_icon(canvas, max(slc_pin_px - 2, 0), max(top_contour_px - 25, 0), &I_arrow_down);
 
     canvas_set_font(canvas, FontSecondary);
-    furi_string_printf(buffer, "%s", my_format.format_name);
-    canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, furi_string_get_cstr(buffer));
+    const char* label = my_format.format_name;
+    uint16_t label_w = canvas_string_width(canvas, label);
+    if(slc_pin_px + 4 >= (int)(127 - label_w) && slc_pin_px > (int)(label_w + 4)) {
+        canvas_draw_str_aligned(canvas, 2, 1, AlignLeft, AlignTop, label);
+    } else {
+        canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, label);
+    }
     furi_string_free(buffer);
 }
 
