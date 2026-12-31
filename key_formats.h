@@ -1,7 +1,35 @@
 #ifndef KEY_FORMATS_H
 #define KEY_FORMATS_H
 
-#define FORMAT_NUM 38
+#include <stdint.h>
+#include <stdbool.h>
+
+#define FORMAT_NUM 90
+#define MAX_CUTS   12
+
+typedef enum {
+    Fixed,
+    Edge,
+    Slot,
+    Bit,
+    Tube,
+    Dimple
+} KeyShape;
+typedef enum {
+    Positions,
+    Width,
+    Thickness,
+    Pitch,
+    First,
+    Flat,
+    Step,
+    Tail,
+    Shaft,
+    Bore,
+    Length,
+    Angle,
+    DimCount
+} Dimension;
 
 typedef struct {
     char* manufacturer;
@@ -25,6 +53,8 @@ typedef struct {
 
     int macs;
     int clearance;
+    KeyShape shape;
+    const uint16_t* defaults;
 } KeyFormat;
 
 extern const KeyFormat all_formats[FORMAT_NUM];

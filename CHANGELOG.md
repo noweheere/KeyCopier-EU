@@ -1,3 +1,10 @@
+## 1.1
+
+- Added 39 fixed edge layouts and 13 editable templates for mailbox, room door, safe and custom measurements.
+- Added dimension setup, independent sides and scrolling for long profiles.
+- Added .keycopy v2 for templates while retaining v1 for fixed profiles.
+- Reworked the file list and validated saved measurements before replacing the current values. Save now protects existing files.
+
 ## 1.0
 
 - Rebranded as **Key Copier EU** with dedicated app ID key_copier_eu so it installs alongside upstream Key Copier without conflicts.

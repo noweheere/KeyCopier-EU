@@ -8,19 +8,153 @@ void exit_widget_callback(GuiButtonType result, InputType type, void* context) {
     }
 }
 
-void initialize_model(KeyCopierModel* model) {
-    if(model->depth != NULL) {
-        free(model->depth);
+#define LIMIT(field, title, low, high) [field] = {title, low, high},
+static const struct {
+    const char* name;
+    int low;
+    int high;
+} limits[DimCount] = {
+#include "limits.inc"
+};
+
+static bool field_used(const KeyFormat* f, int i) {
+    return f->defaults[i] || (i == Bore && f->shape == Bit);
+}
+
+// Keep measurements in integer hundredths of a millimeter until rendering.
+static bool apply_dimensions(KeyCopierModel* m) {
+    KeyFormat* f = &m->format;
+    uint16_t* d = m->dims;
+    for(int i = 0; i < DimCount; i++) {
+        if(field_used(f, i)) {
+            if(d[i] < limits[i].low || d[i] > limits[i].high) return false;
+        } else if(d[i])
+            return false;
     }
-    model->format_index = 0;
-    memcpy(&model->format, &all_formats[model->format_index], sizeof(KeyFormat));
-    model->depth = (uint8_t*)malloc((model->format.pin_num + 1) * sizeof(uint8_t));
-    for(uint8_t i = 0; i <= model->format.pin_num; i++) {
-        model->depth[i] = model->format.min_depth_ind;
+    int budget = (d[Width] - 100) / f->sides;
+    if(f->shape == Tube || f->shape == Bit) {
+        if(d[Bore] + 80 > d[Shaft]) return false;
+        if(f->shape == Tube) {
+            if(d[Bore] < 100 || d[Flat] >= d[Shaft] || d[Positions] < 3) return false;
+            budget = d[Length] - 200;
+        } else {
+            if(d[Thickness] >= d[Shaft]) return false;
+            budget = d[Width] - 50;
+        }
+    } else {
+        if(d[Flat] >= d[Pitch] || d[Flat] >= 2 * d[First] || d[Flat] >= 2 * d[Tail]) return false;
+        if(f->shape == Dimple) {
+            if(d[Flat] >= d[Width]) return false;
+            budget = (d[Thickness] - 40) / f->sides;
+        }
     }
-    model->pin_slc = 1;
-    model->data_loaded = 0;
-    model->key_name_str = furi_string_alloc();
+    if(budget < d[Step]) return false;
+    f->pin_num = d[Positions];
+    f->max_depth_ind = min(99, budget / d[Step]);
+    f->depth_step_inch = d[Step] / 2540.0;
+    f->uncut_depth_inch = d[Width] / 2540.0;
+    f->first_pin_inch = (f->shape == Bit ? d[Pitch] * 0.5 : d[First]) / 2540.0;
+    f->pin_increment_inch = d[Pitch] / 2540.0;
+    f->last_pin_inch = f->first_pin_inch + (f->pin_num - 1) * f->pin_increment_inch;
+    f->elbow_inch = d[Tail] / 2540.0;
+    f->pin_width_inch = d[Flat] / 2540.0;
+    f->drill_angle = d[Angle];
+    for(int i = 0; i < 2 * MAX_CUTS; i++)
+        if(m->depth[i] > f->max_depth_ind) return false;
+    return true;
+}
+
+static void select_format(KeyCopierModel* m, size_t index) {
+    m->format_index = index;
+    m->format = all_formats[index];
+    m->side = m->editor = 0;
+    m->fine = false;
+    m->pin_slc = 1;
+    memset(m->depth, m->format.min_depth_ind, sizeof m->depth);
+    if(m->format.defaults) {
+        memcpy(m->dims, m->format.defaults, sizeof m->dims);
+        furi_check(apply_dimensions(m));
+    }
+}
+
+static int cut_count(const KeyFormat* f) {
+    return f->pin_num * ((f->defaults && f->sides == 2) ? 2 : 1);
+}
+
+static bool parse_values(const char* cursor, uint16_t* values, size_t count, char sep) {
+    for(size_t i = 0; i < count; i++) {
+        if(*cursor < '0' || *cursor > '9') return false;
+        unsigned value = 0;
+        while(*cursor >= '0' && *cursor <= '9') {
+            value = value * 10 + (*cursor++ - '0');
+            if(value > 65535) return false;
+        }
+        values[i] = value;
+        if(i + 1 < count && *cursor++ != sep) return false;
+    }
+    return !*cursor;
+}
+
+static bool load_measurement(FlipperFormat* file, KeyCopierModel* m, FuriString* s) {
+    uint32_t version;
+    if(!flipper_format_read_header(file, s, &version) ||
+       strcmp(furi_string_get_cstr(s), "Flipper Key Copier File") ||
+       (version != 1 && version != 2))
+        return false;
+    if(!flipper_format_read_string(file, "Manufacturer", s)) return false;
+    FuriString* maker = furi_string_alloc_set(s);
+    bool has_name = flipper_format_read_string(file, "Format Name", s);
+    size_t i = 0;
+    for(; i < COUNT_OF(all_formats); i++) {
+        if(has_name && !strcmp(furi_string_get_cstr(maker), all_formats[i].manufacturer) &&
+           !strcmp(furi_string_get_cstr(s), all_formats[i].format_name))
+            break;
+    }
+    furi_string_free(maker);
+    if(i == COUNT_OF(all_formats) || (version == 2) != (all_formats[i].defaults != NULL))
+        return false;
+    select_format(m, i);
+    if(version == 2) {
+        if(!flipper_format_read_string(file, "Dimensions", s) ||
+           !parse_values(furi_string_get_cstr(s), m->dims, DimCount, ' ') || !apply_dimensions(m))
+            return false;
+    }
+    uint16_t values[2 * MAX_CUTS];
+    KeyFormat* f = &m->format;
+    if(!flipper_format_read_string(file, "Number of Pins", s) ||
+       !parse_values(furi_string_get_cstr(s), values, 1, ' ') || values[0] != f->pin_num ||
+       !flipper_format_read_string(file, "Bitting Pattern", s) ||
+       !parse_values(furi_string_get_cstr(s), values, cut_count(f), '-'))
+        return false;
+    for(int j = 0; j < cut_count(f); j++) {
+        if(values[j] < f->min_depth_ind || values[j] > f->max_depth_ind) return false;
+        m->depth[j / f->pin_num * MAX_CUTS + j % f->pin_num] = values[j];
+    }
+    return true;
+}
+
+static bool save_measurement(FlipperFormat* file, const KeyCopierModel* m, FuriString* s) {
+    const KeyFormat* f = &m->format;
+    const uint32_t count = f->pin_num, macs = f->macs;
+    if(!flipper_format_write_header_cstr(file, "Flipper Key Copier File", f->defaults ? 2 : 1) ||
+       !flipper_format_write_string_cstr(file, "Manufacturer", f->manufacturer) ||
+       !flipper_format_write_string_cstr(file, "Format Name", f->format_name) ||
+       !flipper_format_write_string_cstr(file, "Data Sheet", f->format_link))
+        return false;
+    if(f->defaults) {
+        furi_string_reset(s);
+        for(int i = 0; i < DimCount; i++)
+            furi_string_cat_printf(s, "%s%d", i ? " " : "", m->dims[i]);
+        if(!flipper_format_write_string(file, "Dimensions", s)) return false;
+    }
+    furi_string_reset(s);
+    for(int j = 0; j < cut_count(f); j++)
+        furi_string_cat_printf(
+            s, "%s%d", j ? "-" : "", m->depth[j / f->pin_num * MAX_CUTS + j % f->pin_num]);
+    return flipper_format_write_uint32(file, "Number of Pins", &count, 1) &&
+           flipper_format_write_uint32(
+               file, "Maximum Adjacent Cut Specification (MACS)", &macs, 1) &&
+           flipper_format_write_string(file, "Bitting Pattern", s);
 }
 
 static uint32_t key_copier_navigation_exit_callback(void* _context) {
@@ -38,8 +172,73 @@ static uint32_t key_copier_navigation_manufacturer_list_callback(void* _context)
     return KeyCopierViewManufacturerList;
 }
 
+#define PAGE_SIZE 8
+#define KEY_DIR   STORAGE_APP_DATA_PATH_PREFIX
+
+static void show_files(KeyCopierApp* app, unsigned page);
+static void choose_file(void* context, uint32_t index) {
+    KeyCopierApp* app = context;
+    if(index >= PAGE_SIZE) {
+        show_files(app, index == PAGE_SIZE ? app->page + 1 : app->page - 1);
+        return;
+    }
+    Storage* storage = furi_record_open(RECORD_STORAGE);
+    FuriString* s = furi_string_alloc();
+    FlipperFormat* file = flipper_format_file_alloc(storage);
+    KeyCopierModel candidate = {0};
+    FileInfo info;
+    const char* path = furi_string_get_cstr(app->files[index]);
+    bool valid = storage_common_stat(storage, path, &info) == FSE_OK && info.size <= 4096 &&
+                 flipper_format_file_open_existing(file, path) &&
+                 load_measurement(file, &candidate, s);
+    flipper_format_free(file);
+    furi_string_free(s);
+    furi_record_close(RECORD_STORAGE);
+    if(valid) {
+        KeyCopierModel* m = view_get_model(app->view_measure);
+        candidate.key_name_str = m->key_name_str;
+        furi_string_reset(candidate.key_name_str);
+        *m = candidate;
+        view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewMeasure);
+    } else {
+        submenu_set_header(app->file_list, "Invalid file. Unchanged.");
+    }
+}
+
+static void show_files(KeyCopierApp* app, unsigned page) {
+    Storage* storage = furi_record_open(RECORD_STORAGE);
+    storage_simply_mkdir(storage, KEY_DIR);
+    File* dir = storage_file_alloc(storage);
+    submenu_reset(app->file_list);
+    app->page = page;
+    if(page) submenu_add_item(app->file_list, "< Previous", PAGE_SIZE + 1, choose_file, app);
+    unsigned total = 0, shown = 0;
+    if(storage_dir_open(dir, KEY_DIR)) {
+        char name[256];
+        FileInfo info;
+        while(storage_dir_read(dir, &info, name, sizeof name)) {
+            const char* ext = strrchr(name, '.');
+            if(!ext || strcmp(ext, KEY_COPIER_FILE_EXTENSION) || file_info_is_dir(&info)) continue;
+            if(total++ < page * PAGE_SIZE) continue;
+            if(shown == PAGE_SIZE) {
+                submenu_add_item(app->file_list, "Next >", PAGE_SIZE, choose_file, app);
+                break;
+            }
+            furi_string_printf(app->files[shown], "%s/%s", KEY_DIR, name);
+            submenu_add_item(app->file_list, name, shown, choose_file, app);
+            shown++;
+        }
+    }
+    storage_dir_close(dir);
+    storage_file_free(dir);
+    furi_record_close(RECORD_STORAGE);
+    submenu_set_header(app->file_list, shown ? "Load measurement" : "No files. Back to menu");
+    view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewLoad);
+}
+
 static void key_copier_submenu_callback(void* context, uint32_t index) {
     KeyCopierApp* app = (KeyCopierApp*)context;
+    submenu_set_header(app->submenu, "Key Copier EU v1.1");
     switch(index) {
     case KeyCopierSubmenuIndexMeasure:
         view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewMeasure);
@@ -51,7 +250,7 @@ static void key_copier_submenu_callback(void* context, uint32_t index) {
         view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewSave);
         break;
     case KeyCopierSubmenuIndexLoad:
-        view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewLoad);
+        show_files(app, 0);
         break;
     case KeyCopierSubmenuIndexAbout:
         view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewAbout);
@@ -64,14 +263,6 @@ static void key_copier_submenu_callback(void* context, uint32_t index) {
     }
 }
 
-char* manufacturers[COUNT_OF(all_formats)];
-void initialize_manufacturers(char** manufacturers) {
-    // Populate the manufacturers array
-    for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
-        manufacturers[i] = all_formats[i].manufacturer;
-    }
-}
-
 static void manufacturer_selected_callback(void* context, uint32_t index);
 static void format_selected_callback(void* context, uint32_t index);
 
@@ -81,28 +272,19 @@ static void key_copier_config_enter_callback(void* context) {
     // Clear manufacturer list
     submenu_reset(app->manufacturer_list);
 
-    // Track added manufacturers to avoid duplicates
-    char* added_manufacturers[COUNT_OF(all_formats)];
-    size_t added_count = 0;
-
-    // Add unique manufacturers
-    for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
-        bool already_added = false;
-        for(size_t j = 0; j < added_count; j++) {
-            if(strcmp(all_formats[i].manufacturer, added_manufacturers[j]) == 0) {
-                already_added = true;
-                break;
-            }
-        }
-
-        if(!already_added) {
-            submenu_add_item(
-                app->manufacturer_list,
-                all_formats[i].manufacturer,
-                i,
-                manufacturer_selected_callback,
-                app);
-            added_manufacturers[added_count++] = all_formats[i].manufacturer;
+    for(int pass = 0; pass < 2; pass++) {
+        for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
+            if((all_formats[i].defaults != NULL) != (pass == 0)) continue;
+            size_t j = 0;
+            while(j < i && strcmp(all_formats[i].manufacturer, all_formats[j].manufacturer))
+                j++;
+            if(j == i)
+                submenu_add_item(
+                    app->manufacturer_list,
+                    all_formats[i].manufacturer,
+                    i,
+                    manufacturer_selected_callback,
+                    app);
         }
     }
 
@@ -111,62 +293,35 @@ static void key_copier_config_enter_callback(void* context) {
 
 static const char* key_name_entry_text = "Enter name";
 static void key_copier_file_saver(void* context) {
-    KeyCopierApp* app = (KeyCopierApp*)context;
+    KeyCopierApp* app = context;
     KeyCopierModel* model = view_get_model(app->view_measure);
-    bool redraw = true;
-    with_view_model(
-        app->view_measure,
-        KeyCopierModel * model,
-        { furi_string_set(model->key_name_str, app->temp_buffer); },
-        redraw);
-    FuriString* file_path = furi_string_alloc();
-    furi_string_printf(
-        file_path,
-        "%s/%s%s",
-        STORAGE_APP_DATA_PATH_PREFIX,
-        furi_string_get_cstr(model->key_name_str),
-        KEY_COPIER_FILE_EXTENSION);
-
     Storage* storage = furi_record_open(RECORD_STORAGE);
     storage_simply_mkdir(storage, STORAGE_APP_DATA_PATH_PREFIX);
-    FURI_LOG_D(TAG, "mkdir finished");
-    FlipperFormat* flipper_format = flipper_format_file_alloc(storage);
-    do {
-        const uint32_t version = 1;
-        const uint32_t pin_num_buffer = (uint32_t)model->format.pin_num;
-        const uint32_t macs_buffer = (uint32_t)model->format.macs;
-        FuriString* buffer = furi_string_alloc();
-        if(!flipper_format_file_open_always(flipper_format, furi_string_get_cstr(file_path)))
-            break;
-        if(!flipper_format_write_header_cstr(flipper_format, "Flipper Key Copier File", version))
-            break;
-        if(!flipper_format_write_string_cstr(
-               flipper_format, "Manufacturer", model->format.manufacturer))
-            break;
-        if(!flipper_format_write_string_cstr(
-               flipper_format, "Format Name", model->format.format_name))
-            break;
-        if(!flipper_format_write_string_cstr(
-               flipper_format, "Data Sheet", model->format.format_link))
-            break;
-        if(!flipper_format_write_uint32(flipper_format, "Number of Pins", &pin_num_buffer, 1))
-            break;
-        if(!flipper_format_write_uint32(
-               flipper_format, "Maximum Adjacent Cut Specification (MACS)", &macs_buffer, 1))
-            break;
-        for(int i = 0; i < model->format.pin_num; i++) {
-            if(i < model->format.pin_num - 1) {
-                furi_string_cat_printf(buffer, "%d-", model->depth[i]);
-            } else {
-                furi_string_cat_printf(buffer, "%d", model->depth[i]);
-            }
+    FuriString* path = furi_string_alloc_printf(
+        "%s/%s%s", STORAGE_APP_DATA_PATH_PREFIX, app->temp_buffer, KEY_COPIER_FILE_EXTENSION);
+    FuriString* temp = furi_string_alloc_printf("%s.tmp", furi_string_get_cstr(path));
+    FuriString* s = furi_string_alloc();
+    FlipperFormat* file = flipper_format_file_alloc(storage);
+    bool success = false;
+    const char* dest = furi_string_get_cstr(path);
+    const char* stage = furi_string_get_cstr(temp);
+    if(app->temp_buffer[0] && !strchr(app->temp_buffer, '/') && !strchr(app->temp_buffer, '\\') &&
+       !storage_file_exists(storage, dest) && flipper_format_file_open_new(file, stage)) {
+        bool written = save_measurement(file, model, s);
+        if(flipper_format_file_close(file) && written &&
+           storage_common_rename(storage, stage, dest) == FSE_OK) {
+            success = true;
+            furi_string_set(model->key_name_str, app->temp_buffer);
+        } else {
+            storage_simply_remove(storage, stage);
         }
-        if(!flipper_format_write_string(flipper_format, "Bitting Pattern", buffer)) break;
-        furi_string_free(buffer);
-        // signal that the file was written successfully
-    } while(0);
-    flipper_format_free(flipper_format);
-
+    }
+    flipper_format_free(file);
+    furi_string_free(s);
+    furi_string_free(temp);
+    furi_string_free(path);
+    furi_record_close(RECORD_STORAGE);
+    submenu_set_header(app->submenu, success ? "Saved" : "Use new name/check SD");
     view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewSubmenu);
 }
 
@@ -205,510 +360,197 @@ static void key_copier_view_save_callback(void* context) {
     view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewTextInput);
 }
 
-static void key_copier_view_load_callback(void* context) {
-    KeyCopierApp* app = (KeyCopierApp*)context;
-    KeyCopierModel* model = view_get_model(app->view_measure);
-    DialogsFileBrowserOptions browser_options;
-    Storage* storage = furi_record_open(RECORD_STORAGE);
-    storage_simply_mkdir(storage, STORAGE_APP_DATA_PATH_PREFIX);
-    dialog_file_browser_set_basic_options(&browser_options, KEY_COPIER_FILE_EXTENSION, &I_icon);
-    browser_options.base_path = STORAGE_APP_DATA_PATH_PREFIX;
-    furi_string_set(app->file_path, browser_options.base_path);
-    if(dialog_file_browser_show(app->dialogs, app->file_path, app->file_path, &browser_options)) {
-        FlipperFormat* flipper_format = flipper_format_file_alloc(storage);
-        do {
-            if(!flipper_format_file_open_existing(
-                   flipper_format, furi_string_get_cstr(app->file_path)))
-                break;
-            FuriString* format_buffer = furi_string_alloc();
-            FuriString* depth_buffer = furi_string_alloc();
-            if(flipper_format_read_string(flipper_format, "Format Name", format_buffer) &&
-               flipper_format_read_string(flipper_format, "Bitting Pattern", depth_buffer)) {
-                for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
-                    if(!strcmp(furi_string_get_cstr(format_buffer), all_formats[i].format_name)) {
-                        model->format_index = (uint32_t)i;
-                        model->format = all_formats[model->format_index];
-                        if(model->depth != NULL) {
-                            free(model->depth);
-                        }
-                        model->depth =
-                            (uint8_t*)malloc((model->format.pin_num + 1) * sizeof(uint8_t));
-                        for(int j = 0; j <= model->format.pin_num; j++) {
-                            model->depth[j] = model->format.min_depth_ind;
-                        }
-                        model->pin_slc = 1;
-                        break;
-                    }
-                }
-
-                const char* cursor = furi_string_get_cstr(depth_buffer);
-                for(int i = 0; i < model->format.pin_num; i++) {
-                    char* end_ptr;
-                    unsigned long value = strtoul(cursor, &end_ptr, 10);
-
-                    if(end_ptr == cursor || value > 255) {
-                        break;
-                    }
-
-                    model->depth[i] = (uint8_t)value;
-
-                    cursor = end_ptr;
-
-                    if(*cursor == '-') {
-                        cursor++;
-                    }
-                }
-                model->data_loaded = true;
-            }
-            furi_string_free(format_buffer);
-            furi_string_free(depth_buffer);
-            // signal that the file was read successfully
-        } while(0);
-        flipper_format_free(flipper_format);
-    }
-    furi_record_close(RECORD_STORAGE);
-    view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewSubmenu);
-}
-
-// Profilo grafico sperimentale CISA: calcoli omogenei in float.
-static void key_copier_draw_cisa(Canvas* canvas, KeyCopierModel* model, FuriString* buffer) {
-    KeyFormat* fmt = &model->format;
-    const float scale = (float)INCHES_PER_PX;
-    const int baseline = (int)roundf(62.0f - (float)fmt->uncut_depth_inch / scale);
-    const float radians = (180.0f - (float)fmt->drill_angle) * 3.14159265f / 360.0f;
-    const float slope = tanf(radians);
-
-    int end_x = (int)roundf(((float)fmt->last_pin_inch + (float)fmt->elbow_inch) / scale);
-    if(end_x > 127) end_x = 127;
-    if(end_x < 0) end_x = 0;
-
-    int previous_y = baseline;
-    if(previous_y < 0) previous_y = 0;
-    if(previous_y > 63) previous_y = 63;
-
-    for(int x = 0; x <= end_x; x++) {
-        float cut_depth = 0.0f;
-        for(int p = 0; p < fmt->pin_num; p++) {
-            const float center =
-                ((float)fmt->first_pin_inch + (float)p * (float)fmt->pin_increment_inch) / scale;
-            const float depth = ((float)model->depth[p] - (float)fmt->min_depth_ind) *
-                                ((float)fmt->depth_step_inch / scale);
-            const float candidate = depth - fabsf((float)x - center) * slope;
-            if(candidate > cut_depth) cut_depth = candidate;
+static float cut_drop(const KeyCopierModel* m, float x, int row, float slope) {
+    const KeyFormat* f = &m->format;
+    float center = f->first_pin_inch;
+    float result = 0;
+    for(int i = 0; i < f->pin_num; i++, center += (float)f->pin_increment_inch) {
+        float drop = (m->depth[row * MAX_CUTS + i] - f->min_depth_ind) * (float)f->depth_step_inch;
+        float dx = fabsf(x - center);
+        if(f->shape == Bit || f->shape == Slot) {
+            float span = f->shape == Bit ? f->pin_increment_inch : f->pin_width_inch;
+            if(2 * dx <= span) return drop;
+        } else {
+            float offset = dx - (float)f->pin_width_inch * 0.5f;
+            if(offset > 0) drop -= offset * slope;
+            if(drop > result) result = drop;
         }
-        int y = baseline + (int)roundf(cut_depth);
-        if(y < 0) y = 0;
-        if(y > 63) y = 63;
-        if(x > 0) canvas_draw_line(canvas, x - 1, previous_y, x, y);
-        previous_y = y;
     }
-
-    for(int p = 0; p < fmt->pin_num; p++) {
-        const int x = (int)roundf(
-            ((float)fmt->first_pin_inch + (float)p * (float)fmt->pin_increment_inch) / scale);
-        furi_string_printf(buffer, "%d", model->depth[p]);
-        canvas_draw_str_aligned(
-            canvas, x, baseline - 12, AlignCenter, AlignCenter, furi_string_get_cstr(buffer));
-        canvas_draw_line(canvas, x, baseline - 5, x, baseline);
-    }
-
-    const int selected_x = (int)roundf(
-        ((float)fmt->first_pin_inch +
-         (float)(model->pin_slc - 1) * (float)fmt->pin_increment_inch) /
-        scale);
-    canvas_draw_icon(canvas, selected_x - 2, baseline - 25, &I_arrow_down);
-    // Battuta iniziale
-    canvas_draw_line(canvas, 0, baseline - 6, 0, baseline);
-
-    // Bordo inferiore e raccordo finale
-    int elbow_px = (int)roundf((float)fmt->elbow_inch / scale);
-
-    int tip_x = end_x + elbow_px;
-    if(tip_x > 127) tip_x = 127;
-
-    int tip_y = 62 - elbow_px;
-    if(tip_y < 0) tip_y = 0;
-
-    canvas_draw_line(canvas, 0, 62, end_x, 62);
-    canvas_draw_line(canvas, end_x, 62, tip_x, tip_y);
-    canvas_set_font(canvas, FontSecondary);
-    uint16_t label_w = canvas_string_width(canvas, fmt->format_name);
-    if(selected_x + 4 >= (int)(127 - label_w) && selected_x > (int)(label_w + 4)) {
-        canvas_draw_str_aligned(canvas, 2, 1, AlignLeft, AlignTop, fmt->format_name);
-    } else {
-        canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, fmt->format_name);
-    }
+    return result;
 }
 
 static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
-    static double inches_per_px = (double)INCHES_PER_PX;
-    canvas_set_bitmap_mode(canvas, true);
-    KeyCopierModel* my_model = (KeyCopierModel*)model;
-    KeyFormat my_format = my_model->format;
-    FuriString* buffer = furi_string_alloc();
-    if(strcmp(my_format.manufacturer, "CISA") == 0) {
-        key_copier_draw_cisa(canvas, my_model, buffer);
-        furi_string_free(buffer);
+    KeyCopierModel* m = model;
+    const KeyFormat* f = &m->format;
+    const uint16_t* d = m->dims;
+    int pos = m->pin_slc - 1;
+    int depth = m->depth[m->side * MAX_CUTS + pos];
+    char txt[48];
+    canvas_set_font(canvas, FontSecondary);
+    if(m->editor) {
+        int i = m->editor - 1;
+        canvas_draw_str(canvas, 2, 10, f->format_name);
+        canvas_draw_str_aligned(canvas, 64, 23, AlignCenter, AlignBottom, limits[i].name);
+        if(i == Positions || i == Angle)
+            snprintf(txt, sizeof txt, "<  %d  >", d[i]);
+        else
+            snprintf(txt, sizeof txt, "<  %d.%02d mm  >", d[i] / 100, d[i] % 100);
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignBottom, txt);
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str(canvas, 1, 50, m->fine ? "Hold OK: normal step" : "Hold OK: fine step");
+        canvas_draw_str(canvas, 1, 62, "Up/Dn edit   OK: cuts");
         return;
     }
-    int pin_half_width_px = (int)round((my_format.pin_width_inch / inches_per_px) / 2);
-    int pin_step_px = (int)round(my_format.pin_increment_inch / inches_per_px);
-    double drill_radians =
-        (180 - my_format.drill_angle) / 2 / 180 * (double)M_PI; // Convert angle to radians
-    double tangent = tan(drill_radians);
-    int top_contour_px = (int)round(62 - my_format.uncut_depth_inch / inches_per_px);
-    int bottom_contour_px = 0;
-
-    if(my_format.sides == 2)
-        bottom_contour_px =
-            top_contour_px + (int)round(my_format.uncut_depth_inch / inches_per_px);
-    int post_extra_x_px = 0;
-    int pre_extra_x_px = 0;
-    int bottom_post_extra_x_px = 0; // new
-    int bottom_pre_extra_x_px = 0; // new
-    int level_contour_px =
-        (int)round((my_format.last_pin_inch + my_format.elbow_inch) / inches_per_px);
-    for(int current_pin = 1; current_pin <= my_model->format.pin_num; current_pin += 1) {
-        double current_center_px =
-            my_format.first_pin_inch + (current_pin - 1) * my_format.pin_increment_inch;
-        int pin_center_px = (int)round(current_center_px / inches_per_px);
-
-        furi_string_printf(buffer, "%d", my_model->depth[current_pin - 1]);
-        canvas_draw_str_aligned(
-            canvas,
-            pin_center_px,
-            top_contour_px - 12,
-            AlignCenter,
-            AlignCenter,
-            furi_string_get_cstr(buffer));
-
-        canvas_draw_line(
-            canvas,
-            pin_center_px,
-            top_contour_px - 5,
-            pin_center_px,
-            top_contour_px); // the vertical line to indicate pin center
-        int current_depth = my_model->depth[current_pin - 1] - my_format.min_depth_ind;
-        int current_depth_px =
-            (int)round(current_depth * my_format.depth_step_inch / inches_per_px);
-        canvas_draw_line(
-            canvas,
-            pin_center_px - pin_half_width_px,
-            top_contour_px + current_depth_px,
-            pin_center_px + pin_half_width_px,
-            top_contour_px + current_depth_px); // draw top pin width horizontal line
-
-        if(my_format.sides == 2) { // new
-            int last_depth =
-                (current_pin > 1) ? my_model->depth[current_pin - 2] - my_format.min_depth_ind : 0;
-            int next_depth = (current_pin < my_format.pin_num) ?
-                                 my_model->depth[current_pin] - my_format.min_depth_ind :
-                                 0;
-            int current_depth = my_model->depth[current_pin - 1] - my_format.min_depth_ind;
-            int current_depth_px =
-                (int)round(current_depth * my_format.depth_step_inch / inches_per_px);
-
-            // Draw horizontal line for bottom pin
-            canvas_draw_line(
-                canvas,
-                pin_center_px - pin_half_width_px,
-                bottom_contour_px - current_depth_px,
-                pin_center_px + pin_half_width_px,
-                bottom_contour_px - current_depth_px);
-
-            // Handle first pin for bottom
-            if(current_pin == 1) {
-                canvas_draw_line(
-                    canvas,
-                    0,
-                    bottom_contour_px,
-                    pin_center_px - pin_half_width_px - current_depth_px,
-                    bottom_contour_px);
-                last_depth = 0;
-                bottom_pre_extra_x_px = max(current_depth_px + pin_half_width_px, 0);
-            }
-
-            // Handle left side intersection for bottom
-            if((last_depth + current_depth) > my_format.clearance) {
-                if(current_pin != 1) {
-                    bottom_pre_extra_x_px =
-                        min(max(pin_step_px - bottom_post_extra_x_px, pin_half_width_px),
-                            pin_step_px - pin_half_width_px);
-                }
-                canvas_draw_line(
-                    canvas,
-                    pin_center_px - bottom_pre_extra_x_px,
-                    bottom_contour_px -
-                        max((int)round(
-                                (current_depth_px - (bottom_pre_extra_x_px - pin_half_width_px)) *
-                                tangent),
-                            0),
-                    pin_center_px - pin_half_width_px,
-                    bottom_contour_px - (int)round(current_depth_px * tangent));
-            } else {
-                int last_depth_px =
-                    (int)round(last_depth * my_format.depth_step_inch / inches_per_px);
-                int up_slope_start_x_px = pin_center_px - pin_half_width_px - current_depth_px;
-                canvas_draw_line(
-                    canvas,
-                    pin_center_px - pin_half_width_px - current_depth_px,
-                    bottom_contour_px,
-                    pin_center_px - pin_half_width_px,
-                    bottom_contour_px - (int)round(current_depth_px * tangent));
-                canvas_draw_line(
-                    canvas,
-                    min(pin_center_px - pin_step_px + pin_half_width_px + last_depth_px,
-                        up_slope_start_x_px),
-                    bottom_contour_px,
-                    up_slope_start_x_px,
-                    bottom_contour_px);
-            }
-
-            // Handle right side intersection for bottom
-            if((current_depth + next_depth) > my_format.clearance) {
-                double numerator = (double)current_depth;
-                double denominator = (double)(current_depth + next_depth);
-                double product = (numerator / denominator) * pin_step_px;
-                bottom_post_extra_x_px =
-                    (int)min(max(product, pin_half_width_px), pin_step_px - pin_half_width_px);
-                canvas_draw_line(
-                    canvas,
-                    pin_center_px + pin_half_width_px,
-                    bottom_contour_px - current_depth_px,
-                    pin_center_px + bottom_post_extra_x_px,
-                    bottom_contour_px -
-                        max(current_depth_px -
-                                (int)round((bottom_post_extra_x_px - pin_half_width_px) * tangent),
-                            0));
-            } else {
-                canvas_draw_line(
-                    canvas,
-                    pin_center_px + pin_half_width_px,
-                    bottom_contour_px - (int)round(current_depth_px * tangent),
-                    pin_center_px + pin_half_width_px + current_depth_px,
-                    bottom_contour_px);
-            }
-        }
-        // new end
-
-        int last_depth =
-            (current_pin > 1) ? my_model->depth[current_pin - 2] - my_format.min_depth_ind : 0;
-        int next_depth = (current_pin < my_format.pin_num) ?
-                             my_model->depth[current_pin] - my_format.min_depth_ind :
-                             0;
-        if(current_pin == 1) {
-            canvas_draw_line(
-                canvas,
-                0,
-                top_contour_px,
-                pin_center_px - pin_half_width_px - current_depth_px,
-                top_contour_px); // draw top shoulder
-            last_depth = 0;
-            pre_extra_x_px = max(current_depth_px + pin_half_width_px, 0);
-            if(my_format.sides == 2) {
-                canvas_draw_line(
-                    canvas,
-                    0,
-                    bottom_contour_px,
-                    pin_center_px - pin_half_width_px - current_depth_px,
-                    bottom_contour_px); // draw bottom shoulder (hidden by level contour)
-            } else {
-                canvas_draw_line(canvas, 0, 62, level_contour_px, 62);
-            }
-        }
-        if(current_pin == my_model->format.pin_num) {
-            next_depth = 0;
-        }
-        if((last_depth + current_depth) > my_format.clearance) { // yes
-            // intersection
-
-            if(current_pin != 1) {
-                pre_extra_x_px =
-                    min(max(pin_step_px - post_extra_x_px, pin_half_width_px),
-                        pin_step_px - pin_half_width_px);
-            }
-            canvas_draw_line(
-                canvas,
-                pin_center_px - pre_extra_x_px,
-                top_contour_px +
-                    max((int)round(
-                            (current_depth_px - (pre_extra_x_px - pin_half_width_px)) * tangent),
-                        0),
-                pin_center_px - pin_half_width_px,
-                top_contour_px + (int)round(current_depth_px * tangent));
-        } else {
-            int last_depth_px = (int)round(last_depth * my_format.depth_step_inch / inches_per_px);
-            int down_slope_start_x_px = pin_center_px - pin_half_width_px - current_depth_px;
-            canvas_draw_line(
-                canvas,
-                pin_center_px - pin_half_width_px - current_depth_px,
-                top_contour_px,
-                pin_center_px - pin_half_width_px,
-                top_contour_px + (int)round(current_depth_px * tangent));
-            canvas_draw_line(
-                canvas,
-                min(pin_center_px - pin_step_px + pin_half_width_px + last_depth_px,
-                    down_slope_start_x_px),
-                top_contour_px,
-                down_slope_start_x_px,
-                top_contour_px);
-        }
-        if((current_depth + next_depth) > my_format.clearance) { //yes intersection
-            double numerator = (double)current_depth;
-            double denominator = (double)(current_depth + next_depth);
-            double product = (numerator / denominator) * pin_step_px;
-            post_extra_x_px =
-                (int)min(max(product, pin_half_width_px), pin_step_px - pin_half_width_px);
-            canvas_draw_line(
-                canvas,
-                pin_center_px + pin_half_width_px,
-                top_contour_px + current_depth_px,
-                pin_center_px + post_extra_x_px,
-                top_contour_px +
-                    max(current_depth_px -
-                            (int)round((post_extra_x_px - pin_half_width_px) * tangent),
-                        0));
-        } else { // no intersection
-            canvas_draw_line(
-                canvas,
-                pin_center_px + pin_half_width_px,
-                top_contour_px + (int)round(current_depth_px * tangent),
-                pin_center_px + pin_half_width_px + current_depth_px,
-                top_contour_px);
-        }
-    }
-
-    int elbow_px = (int)round(my_format.elbow_inch / inches_per_px);
-    int clamped_level_px = min(max(level_contour_px, 0), 127);
-    int tip_x = min(clamped_level_px + elbow_px, 127);
-    int tip_y = max(62 - (tip_x - clamped_level_px), 0);
-    canvas_draw_line(canvas, clamped_level_px, 62, tip_x, tip_y);
-    canvas_draw_line(canvas, 0, max(top_contour_px - 6, 0), 0, top_contour_px);
-    if(my_format.stop == 2) {
-        // Draw a line using level_contour_px if stop equals 2 elbow must be firt pin inch
-        canvas_draw_line(canvas, clamped_level_px, top_contour_px, clamped_level_px, 63);
-        //  } else {
-        // Otherwise, draw a default line
-        //    canvas_draw_line(canvas, 0, top_contour_px, 0, 63); // too confusing but may want later
-    }
-
-    int slc_pin_px = (int)round(
-        (my_format.first_pin_inch + (my_model->pin_slc - 1) * my_format.pin_increment_inch) /
-        inches_per_px);
-    canvas_draw_icon(canvas, max(slc_pin_px - 2, 0), max(top_contour_px - 25, 0), &I_arrow_down);
-
-    canvas_set_font(canvas, FontSecondary);
-    const char* label = my_format.format_name;
-    uint16_t label_w = canvas_string_width(canvas, label);
-    if(slc_pin_px + 4 >= (int)(127 - label_w) && slc_pin_px > (int)(label_w + 4)) {
-        canvas_draw_str_aligned(canvas, 2, 1, AlignLeft, AlignTop, label);
+    if(f->defaults) {
+        snprintf(
+            txt,
+            sizeof txt,
+            "%c%d/%d  %d  OK: %s",
+            'A' + m->side,
+            pos + 1,
+            f->pin_num,
+            depth,
+            m->side + 1 < f->sides ? "side B" : "setup");
     } else {
-        canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, label);
+        snprintf(txt, sizeof txt, "%s  %d=%d", f->format_name, pos + 1, depth);
+        if(canvas_string_width(canvas, txt) > 126)
+            snprintf(
+                txt,
+                sizeof txt,
+                "%d/%d = %d   %s",
+                pos + 1,
+                f->pin_num,
+                depth,
+                f->stop == 2 ? "Tip" : "Shoulder");
     }
-    furi_string_free(buffer);
+    canvas_draw_str(canvas, 1, 9, txt);
+    const float px = INCHES_PER_PX;
+    if(f->shape == Tube) {
+        canvas_draw_circle(canvas, 26, 37, 22);
+        for(int i = 0; i < f->pin_num; i++) {
+            float a = 6.2831853f * i / f->pin_num;
+            int x = 26 + roundf(17 * sinf(a)), y = 37 - roundf(17 * cosf(a));
+            if(i == pos)
+                canvas_draw_disc(canvas, x, y, 3);
+            else
+                canvas_draw_circle(canvas, x, y, 2);
+        }
+        snprintf(txt, sizeof txt, "%d.%02d mm", depth * d[Step] / 100, depth * d[Step] % 100);
+        canvas_draw_str(canvas, 54, 30, txt);
+        canvas_draw_str(canvas, 54, 44, "Clockwise");
+        canvas_draw_str(canvas, 54, 57, "Diagram");
+        return;
+    }
+    float pitch = f->pin_increment_inch;
+    float first = f->first_pin_inch;
+    float end = f->last_pin_inch + f->elbow_inch;
+    if(f->shape == Bit) end = pitch * f->pin_num;
+    int offset = 0;
+    int selected = roundf((first + pos * pitch) / px);
+    int end_px = roundf(end / px);
+    if(end_px > 127) offset = min(end_px - 127, max(0, selected - 80));
+    if(f->stop == 2) offset = max(0, end_px - 127);
+    if(offset > 0 && selected < offset + 3) offset = max(0, selected - 3);
+    int last = min(127, end_px - offset);
+    int top = 62 - roundf((float)f->uncut_depth_inch / px);
+    // Keep scale on large blades and display the active edge on its own.
+    if(top < 16) top = 16;
+    int row = m->side;
+    float slope = tanf((180.0f - (float)f->drill_angle) * 3.14159265f / 360.0f);
+    int prev = top, prev_b = 62;
+    for(int i = 0; i <= last; i++) {
+        float x = (i + offset) * px;
+        int y = top, bottom = 62;
+        if(f->shape != Dimple) y += roundf(cut_drop(m, x, row, slope) / px);
+        if(f->shape == Fixed && f->sides == 2) bottom -= roundf(cut_drop(m, x, 0, slope) / px);
+        if(i) {
+            canvas_draw_line(canvas, i - 1, min(prev, 63), i, min(y, 63));
+            if(62 - roundf((float)f->uncut_depth_inch / px) >= 16)
+                canvas_draw_line(canvas, i - 1, prev_b, i, bottom);
+        }
+        prev = y;
+        prev_b = bottom;
+    }
+    if(!offset) canvas_draw_line(canvas, 0, top - 4, 0, top);
+    if(f->stop == 2) canvas_draw_line(canvas, last, top, last, 62);
+    for(int i = 0; i < f->pin_num; i++) {
+        int x = roundf((first + i * pitch) / px) - offset;
+        if(x < 0 || x > 127) continue;
+        if(f->shape == Dimple) {
+            canvas_draw_circle(
+                canvas, x, (top + 62) / 2, max(1, roundf((float)f->pin_width_inch / px / 2)));
+            if(m->depth[row * MAX_CUTS + i]) canvas_draw_dot(canvas, x, (top + 62) / 2);
+        }
+        if(i == pos) {
+            canvas_draw_disc(canvas, x, top - 3, 2);
+            canvas_draw_line(canvas, x, top - 3, x, top);
+        } else
+            canvas_draw_dot(canvas, x, top - 2);
+        if(top >= 25 && (pitch / px >= 11 ||
+                         (m->depth[row * MAX_CUTS + i] < 10 && pitch / px >= 7) || i == pos)) {
+            snprintf(txt, sizeof txt, "%d", m->depth[row * MAX_CUTS + i]);
+            canvas_draw_str_aligned(canvas, x, top - 6, AlignCenter, AlignBottom, txt);
+        }
+    }
+}
+
+static void edit_measurement(KeyCopierModel* m, InputEvent* event) {
+    KeyFormat* f = &m->format;
+    if(event->key == InputKeyOk) {
+        if(event->type == InputTypeLong && m->editor) m->fine = !m->fine;
+        if(event->type != InputTypeShort || !f->defaults) return;
+        if(m->editor)
+            m->editor = m->side = 0;
+        else if(m->side + 1 < f->sides)
+            m->side++;
+        else
+            m->editor = 1;
+        return;
+    }
+    if(event->type != InputTypeShort && event->type != InputTypeRepeat) return;
+    int h = (event->key == InputKeyRight) - (event->key == InputKeyLeft);
+    int v = (event->key == InputKeyDown) - (event->key == InputKeyUp);
+    if(m->editor) {
+        int i = m->editor - 1;
+        if(h) {
+            do {
+                i = (i + h + DimCount) % DimCount;
+            } while(!field_used(f, i));
+            m->editor = i + 1;
+        } else if(v) {
+            int amount = (i == Positions || i == Angle || m->fine || i == Step) ?
+                             1 :
+                             (event->type == InputTypeRepeat ? 50 : 5);
+            KeyCopierModel candidate = *m;
+            candidate.dims[i] -= v * amount;
+            if(apply_dimensions(&candidate)) {
+                if(i == Positions && candidate.dims[i] < m->dims[i]) {
+                    for(int side = 0; side < f->sides; side++)
+                        candidate.depth[side * MAX_CUTS + candidate.dims[i]] = 0;
+                }
+                candidate.pin_slc = min(candidate.pin_slc, candidate.format.pin_num);
+                *m = candidate;
+            }
+        }
+        return;
+    }
+    m->pin_slc = min(f->pin_num, max(1, m->pin_slc + h));
+    int pos = m->pin_slc - 1;
+    uint8_t* cuts = m->depth + m->side * MAX_CUTS;
+    int value = cuts[pos] + v;
+    if(value < f->min_depth_ind || value > f->max_depth_ind) return;
+    if(f->macs && ((pos > 0 && (cuts[pos - 1] - value) * v < -f->macs) ||
+                   (pos + 1 < f->pin_num && (cuts[pos + 1] - value) * v < -f->macs)))
+        return;
+    cuts[pos] = value;
 }
 
 static bool key_copier_view_measure_input_callback(InputEvent* event, void* context) {
-    KeyCopierApp* app = (KeyCopierApp*)context;
-    if(event->type == InputTypeShort) {
-        switch(event->key) {
-        case InputKeyLeft: {
-            bool redraw = true;
-            with_view_model(
-                app->view_measure,
-                KeyCopierModel * model,
-                {
-                    if(model->pin_slc > 1) {
-                        model->pin_slc--;
-                    }
-                },
-                redraw);
-            break;
-        }
-        case InputKeyRight: {
-            bool redraw = true;
-            with_view_model(
-                app->view_measure,
-                KeyCopierModel * model,
-                {
-                    if(model->pin_slc < model->format.pin_num) {
-                        model->pin_slc++;
-                    }
-                },
-                redraw);
-            break;
-        }
-        case InputKeyUp: {
-            bool redraw = true;
-            with_view_model(
-                app->view_measure,
-                KeyCopierModel * model,
-                {
-                    if(model->depth[model->pin_slc - 1] > model->format.min_depth_ind) {
-                        if(model->pin_slc == 1) { //first pin only limited by the next one
-                            if(model->depth[model->pin_slc] - model->depth[model->pin_slc - 1] <
-                               model->format.macs)
-                                model->depth[model->pin_slc - 1]--;
-                        } else if(model->pin_slc == model->format.pin_num) { // last pin only limited by
-                            // the previous one
-                            if(model->depth[model->pin_slc - 2] -
-                                   model->depth[model->pin_slc - 1] <
-                               model->format.macs) {
-                                model->depth[model->pin_slc - 1]--;
-                            }
-                        } else {
-                            if(model->depth[model->pin_slc] - model->depth[model->pin_slc - 1] <
-                                   model->format.macs &&
-                               model->depth[model->pin_slc - 2] -
-                                       model->depth[model->pin_slc - 1] <
-                                   model->format.macs) {
-                                model->depth[model->pin_slc - 1]--;
-                            }
-                        }
-                    }
-                },
-                redraw);
-            break;
-        }
-        case InputKeyDown: {
-            bool redraw = true;
-            with_view_model(
-                app->view_measure,
-                KeyCopierModel * model,
-                {
-                    if(model->depth[model->pin_slc - 1] < model->format.max_depth_ind) {
-                        if(model->pin_slc == 1) { //first pin only limited by the next one
-                            if(model->depth[model->pin_slc - 1] - model->depth[model->pin_slc] <
-                               model->format.macs)
-                                model->depth[model->pin_slc - 1]++;
-                        } else if(model->pin_slc == model->format.pin_num) { // last pin only limited by
-                            // the previous one
-                            if(model->depth[model->pin_slc - 1] -
-                                   model->depth[model->pin_slc - 2] <
-                               model->format.macs) {
-                                model->depth[model->pin_slc - 1]++;
-                            }
-                        } else {
-                            if(model->depth[model->pin_slc - 1] - model->depth[model->pin_slc] <
-                                   model->format.macs &&
-                               model->depth[model->pin_slc - 1] -
-                                       model->depth[model->pin_slc - 2] <
-                                   model->format.macs) {
-                                model->depth[model->pin_slc - 1]++;
-                            }
-                        }
-                    }
-                },
-                redraw);
-            break;
-        }
-        default:
-            // Handle other keys or do nothing
-            break;
-        }
-    }
-
-    return false;
+    KeyCopierApp* app = context;
+    if(event->key == InputKeyBack) return false;
+    with_view_model(app->view_measure, KeyCopierModel * m, { edit_measurement(m, event); }, true);
+    return true;
 }
 
 static void manufacturer_selected_callback(void* context, uint32_t index) {
@@ -733,17 +575,8 @@ static void format_selected_callback(void* context, uint32_t index) {
     KeyCopierApp* app = context;
     KeyCopierModel* model = view_get_model(app->view_measure);
 
-    model->format_index = index;
-    model->format = all_formats[index];
-    if(model->depth != NULL) {
-        free(model->depth);
-    }
-    model->depth = malloc((model->format.pin_num + 1) * sizeof(uint8_t));
-    for(uint8_t i = 0; i <= model->format.pin_num; i++) {
-        model->depth[i] = model->format.min_depth_ind;
-    }
-    model->pin_slc = 1;
-    model->data_loaded = false;
+    select_format(model, index);
+    furi_string_reset(model->key_name_str);
 
     view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewMeasure);
 }
@@ -756,10 +589,9 @@ static KeyCopierApp* key_copier_app_alloc() {
     app->view_dispatcher = view_dispatcher_alloc();
     view_dispatcher_attach_to_gui(app->view_dispatcher, gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
-    app->dialogs = furi_record_open(RECORD_DIALOGS);
-    app->file_path = furi_string_alloc();
+
     app->submenu = submenu_alloc();
-    submenu_set_header(app->submenu, "Key Copier EU v1.0");
+    submenu_set_header(app->submenu, "Key Copier EU v1.1");
     submenu_add_item(
         app->submenu,
         "Select Key Format",
@@ -801,18 +633,15 @@ static KeyCopierApp* key_copier_app_alloc() {
     view_allocate_model(app->view_measure, ViewModelTypeLockFree, sizeof(KeyCopierModel));
     KeyCopierModel* model = view_get_model(app->view_measure);
 
-    initialize_model(model);
+    model->key_name_str = furi_string_alloc();
+    select_format(model, 0);
     view_dispatcher_add_view(app->view_dispatcher, KeyCopierViewMeasure, app->view_measure);
 
-    app->variable_item_list_config = variable_item_list_alloc();
     app->view_config_e = view_alloc();
     view_set_context(app->view_config_e, app);
     view_set_previous_callback(app->view_config_e, key_copier_navigation_submenu_callback);
     view_set_enter_callback(app->view_config_e, key_copier_config_enter_callback);
     view_dispatcher_add_view(app->view_dispatcher, KeyCopierViewConfigure_e, app->view_config_e);
-
-    View* view_buffer = view_alloc();
-    view_dispatcher_add_view(app->view_dispatcher, KeyCopierViewConfigure_i, view_buffer);
 
     app->view_save = view_alloc();
     view_set_context(app->view_save, app);
@@ -820,11 +649,13 @@ static KeyCopierApp* key_copier_app_alloc() {
     view_set_previous_callback(app->view_save, key_copier_navigation_submenu_callback);
     view_dispatcher_add_view(app->view_dispatcher, KeyCopierViewSave, app->view_save);
 
-    app->view_load = view_alloc();
-    view_set_context(app->view_load, app);
-    view_set_enter_callback(app->view_load, key_copier_view_load_callback);
-    view_set_previous_callback(app->view_load, key_copier_navigation_submenu_callback);
-    view_dispatcher_add_view(app->view_dispatcher, KeyCopierViewLoad, app->view_load);
+    app->file_list = submenu_alloc();
+    for(int i = 0; i < PAGE_SIZE; i++)
+        app->files[i] = furi_string_alloc();
+    view_set_previous_callback(
+        submenu_get_view(app->file_list), key_copier_navigation_submenu_callback);
+    view_dispatcher_add_view(
+        app->view_dispatcher, KeyCopierViewLoad, submenu_get_view(app->file_list));
 
     app->widget_about = widget_alloc();
     widget_add_text_scroll_element(
@@ -833,10 +664,10 @@ static KeyCopierApp* key_copier_app_alloc() {
         0,
         128,
         64,
-        "Key Copier EU 1.0\nAuthor: @noweheere\nBased on KeyCopier by\nTorron & Maranello89\n\n"
+        "Key Copier EU 1.1\nAuthor: @noweheere\nBased on KeyCopier by\nTorron & Maranello89\n\n"
         "To measure your key:\n\n1. Place it on top of the screen.\n\n2. Use the contour to align "
         "your key.\n\n3. Adjust each pin's depth until they match. It's easier if you look with "
-        "one eye closed.\n\nIncludes US, CISA & DACH/EU profiles.\n\n"
+        "one eye closed.\n\nCustom templates are examples. OK switches sides and setup. Left/Right selects a field. Up/Down edits. Hold OK for fine steps. Measure each side facing up. Bit height starts at shaft edge. Use calipers for dimensions.\n\n"
         "Github: github.com/noweheere/KeyCopier-EU");
     view_set_previous_callback(
         widget_get_view(app->widget_about), key_copier_navigation_submenu_callback);
@@ -899,21 +730,19 @@ static void key_copier_app_free(KeyCopierApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewQRCode);
     widget_free(app->widget_qr_code);
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewMeasure);
-    with_view_model(
-        app->view_measure,
-        KeyCopierModel * model,
-        {
-            if(model->depth != NULL) {
-                free(model->depth);
-            }
-        },
-        false);
+    KeyCopierModel* m = view_get_model(app->view_measure);
+    furi_string_free(m->key_name_str);
+
     view_free(app->view_measure);
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewConfigure_e);
-    view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewConfigure_i);
+
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewSave);
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewLoad);
-    variable_item_list_free(app->variable_item_list_config);
+    view_free(app->view_config_e);
+    view_free(app->view_save);
+    submenu_free(app->file_list);
+    for(int i = 0; i < PAGE_SIZE; i++)
+        furi_string_free(app->files[i]);
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewSubmenu);
     submenu_free(app->submenu);
     view_dispatcher_remove_view(app->view_dispatcher, KeyCopierViewManufacturerList);

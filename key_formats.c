@@ -1,6 +1,34 @@
 #include "key_formats.h"
 // all lengths in inches since it's all American formats
 // angle is in degrees
+// TFC for tip-indexed profiles is the distance from the tip to the last displayed cut.
+// The free margin opposite the stop is nominal. Values in the tables are in 1/10000 in.
+#define EDGE(m, n, page, tip, count, start, pitch, flat, angle, root, step, low, high, limit) \
+    {.manufacturer = m,                                                                       \
+     .format_name = n,                                                                        \
+     .format_link = "TJT 2025 p." #page,                                                      \
+     .stop = (tip) * 2,                                                                       \
+     .first_pin_inch = ((tip) ? 1500 : (start)) / 10000.,                                     \
+     .last_pin_inch = (((tip) ? 1500 : (start)) + ((count) - 1) * (pitch)) / 10000.,          \
+     .pin_increment_inch = (pitch) / 10000.,                                                  \
+     .pin_num = count,                                                                        \
+     .pin_width_inch = (flat) / 10000.,                                                       \
+     .drill_angle = angle,                                                                    \
+     .elbow_inch = ((tip) ? (start) : 1000) / 10000.,                                         \
+     .uncut_depth_inch = (root) / 10000.,                                                     \
+     .deepest_depth_inch = ((root) - ((high) - (low)) * (step)) / 10000.,                     \
+     .depth_step_inch = (step) / 10000.,                                                      \
+     .min_depth_ind = low,                                                                    \
+     .max_depth_ind = high,                                                                   \
+     .macs = limit},
+#define FORM(m, n, kind, faces, ...) \
+    {.manufacturer = m,              \
+     .format_name = n,               \
+     .format_link = "Custom mm",     \
+     .shape = kind,                  \
+     .sides = faces,                 \
+     .defaults = (const uint16_t[DimCount]){__VA_ARGS__}},
+
 const KeyFormat all_formats[] = {
     {.manufacturer = "Kwikset",
      .format_name = "KW1",
@@ -706,7 +734,10 @@ const KeyFormat all_formats[] = {
      .min_depth_ind = 1,
      .max_depth_ind = 6,
      .macs = 4,
-     .clearance = 6}};
+     .clearance = 6},
+#include "edge_profiles.inc"
+#include "templates.inc"
+};
 
 _Static_assert(
     sizeof(all_formats) / sizeof(all_formats[0]) == FORMAT_NUM,

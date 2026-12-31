@@ -1,6 +1,5 @@
 #include "key_copier_eu_icons.h"
 #include "key_formats.h"
-#include <applications/services/dialogs/dialogs.h>
 #include <applications/services/storage/storage.h>
 #include <flipper_format.h>
 #include <furi.h>
@@ -55,7 +54,6 @@ typedef struct {
     View* view_measure;
     View* view_config_e;
     View* view_save;
-    View* view_load;
     Widget* widget_about;
     Widget* widget_qr_code;
     VariableItem* key_name_item;
@@ -64,8 +62,9 @@ typedef struct {
     char* temp_buffer;
     uint32_t temp_buffer_size;
 
-    DialogsApp* dialogs;
-    FuriString* file_path;
+    Submenu* file_list;
+    FuriString* files[8];
+    unsigned page;
     Submenu* manufacturer_list;
     Submenu* format_list;
     char* selected_manufacturer;
@@ -75,7 +74,11 @@ typedef struct {
     uint32_t format_index;
     FuriString* key_name_str;
     uint8_t pin_slc; // The pin that is being adjusted
-    uint8_t* depth; // The cutting depth
+    uint8_t depth[2 * MAX_CUTS];
+    uint16_t dims[DimCount];
+    uint8_t side;
+    uint8_t editor;
+    bool fine;
     bool data_loaded;
     KeyFormat format;
 } KeyCopierModel;

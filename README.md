@@ -1,6 +1,14 @@
 # Key Copier EU
 
-**Key Copier EU** is an extended Flipper Zero key bitting measurement tool based on [KeyCopier by zinongli](https://github.com/zinongli/KeyCopier) and [KeyCopier-Italia by Maranello89](https://github.com/Maranello89/KeyCopier-Italia). It renders true-to-scale key outlines on the 128x64 Flipper Zero screen so you can place a physical key directly on the display and record its bitting pattern.
+**Key Copier EU** is an extended Flipper Zero key bitting measurement tool based on [KeyCopier by zinongli](https://github.com/zinongli/KeyCopier) and [KeyCopier-Italia by Maranello89](https://github.com/Maranello89/KeyCopier-Italia). Version 1.1 contains 77 fixed formats and 13 adjustable templates. Measurements stay on your Flipper.
+
+## Choose a format
+
+- **Mailbox** includes Letterbox and Cam lock A+B.
+- **Room door** includes Buntbart and Hohldorn with an adjustable shaft and optional bore.
+- **Safe** includes Single bit, Double bit A+B and Flat lever.
+- **Custom** includes Edge, Edge A+B, Square A+B, Tubular, Dimple and Dimple A+B.
+- Manufacturer menus include the original 38 formats and 39 additional regular edge layouts. Entries marked TJT refer to pages in [Key Bitting Specifications by Tyler J. Thomas](https://lsamichigan.org/Tech/KeyBittingSpecifications-TylerJThomas.pdf).
 
 ## European (DACH and EU) Key Profiles
 
@@ -18,13 +26,13 @@ All 23 original US, padlock, automotive, and motorcycle profiles (Kwikset, Schla
 
 ## How to Use
 
-1. Open **Select Key Format**, choose the manufacturer, and pick your key profile.
-2. Place your physical key directly on top of the Flipper Zero screen and align the shoulder (or tip stop) with the outline.
-3. Use Left/Right to select each pin and Up/Down to adjust its depth until the outline matches your key.
-4. Use **Save** and **Load** to store and reopen measurements as .keycopy files.
+1. Open **Select Key Format** and select a manufacturer or template. For editable templates, press OK to cycle through side A, side B where available, and setup.
+2. In setup use Left and Right to select a field and Up and Down to change it. Hold OK for fine adjustment. Set your own dimensions before measuring.
+3. In the measurement view, select a position with Left or Right and adjust its value with Up or Down. Use the shoulder or tip stop for alignment. Long outlines scroll. Tubular and dimple views are schematic.
+4. Return to the menu and choose **Save** with a new filename. **Load** opens measurements in the app data folder. Fixed profiles use .keycopy v1 and templates use v2 with dimensions and up to 12 positions per side. The [companion studio](https://keygen-eu.pages.dev/) can read both.
 
-## Disclaimer and Credits
+## Scope and credits
 
-Use only with keys and locks you own or are authorized to work with. European profile measurements are derived from public trade catalog data and standard DIN/EU pin-tumbler reference values for visual reference on the Flipper Zero LCD.
+Use only with keys you own or have permission to measure. Profiles describe selected features of a key. Some inherited dimensions are approximate and the editable defaults are examples. Check dimensions independently. Complex wards, secondary cuts and manufacturer-specific keyways are outside the scope of these templates.
 
 Based on **KeyCopier** by [zinongli](https://github.com/zinongli/KeyCopier) and **KeyCopier-Italia** by [Maranello89](https://github.com/Maranello89/KeyCopier-Italia). Released under the MIT license.
