@@ -21,7 +21,7 @@ All 23 original US, padlock, automotive, and motorcycle profiles (Kwikset, Schla
 1. Open **Select Key Format**, choose the manufacturer, and pick your key profile.
 2. Place your physical key directly on top of the Flipper Zero screen and align the shoulder (or tip stop) with the outline.
 3. Use Left/Right to select each pin and Up/Down to adjust its depth until the outline matches your key.
-4. Use **Save** and **Load** to store and reopen measurements as `.keycopy` files.
+4. Use **Save** and **Load** to store and reopen measurements as .keycopy files.
 
 ## Disclaimer and Credits
 
