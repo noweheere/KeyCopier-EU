@@ -835,7 +835,7 @@ static KeyCopierApp* key_copier_app_alloc() {
         "To measure your key:\n\n1. Place it on top of the screen.\n\n2. Use the contour to align "
         "your key.\n\n3. Adjust each pin's depth until they match. It's easier if you look with "
         "one eye closed.\n\nIncludes US, CISA & DACH/EU profiles.\n\n"
-        "Github: github.com/noweheere/KeyCopier-Italia");
+        "Github: github.com/noweheere/KeyCopier-EU");
     view_set_previous_callback(
         widget_get_view(app->widget_about), key_copier_navigation_submenu_callback);
     view_dispatcher_add_view(

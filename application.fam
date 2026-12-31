@@ -14,5 +14,5 @@ App(
     fap_description="Measure US and European (DACH/EU) mechanical keys on screen",
     fap_version="1.0",
     fap_author="noweheere",
-    fap_weburl="https://github.com/noweheere/KeyCopier-Italia",
+    fap_weburl="https://github.com/noweheere/KeyCopier-EU",
 )
