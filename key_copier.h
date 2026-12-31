@@ -1,4 +1,4 @@
-#include "key_copier_icons.h"
+#include "key_copier_eu_icons.h"
 #include "key_formats.h"
 #include <applications/services/dialogs/dialogs.h>
 #include <applications/services/storage/storage.h>
@@ -17,7 +17,7 @@
 #include <notification/notification_messages.h>
 #include <stdbool.h>
 
-#define TAG "KeyCopier"
+#define TAG "KeyCopierEU"
 
 #define BACKLIGHT_ON              1
 #define KEY_COPIER_FILE_EXTENSION ".keycopy"

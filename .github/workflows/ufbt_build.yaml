@@ -1,25 +1,38 @@
-name: "uFBT Build"
+name: "uFBT Multi-Firmware Build"
 on:
   workflow_dispatch:
   push:
-    branches: 
+    branches:
       - main
       - develop
   pull_request:
-  # schedule: 
-    # do a build every day
-    # - cron: "1 1 * * *"
+
 jobs:
   ufbt-build-action:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - name: dev channel
-            sdk-channel: dev
-          - name: release channel
+          - name: official-release
             sdk-channel: release
-    name: 'ufbt: Build for ${{ matrix.name }}'
+            sdk-index-url: https://update.flipperzero.one/firmware/directory.json
+          - name: official-dev
+            sdk-channel: dev
+            sdk-index-url: https://update.flipperzero.one/firmware/directory.json
+          - name: momentum-release
+            sdk-channel: release
+            sdk-index-url: https://up.momentum-fw.dev/firmware/directory.json
+          - name: momentum-dev
+            sdk-channel: dev
+            sdk-index-url: https://up.momentum-fw.dev/firmware/directory.json
+          - name: unleashed-release
+            sdk-channel: release
+            sdk-index-url: https://up.unleashedflip.com/directory.json
+          - name: unleashed-dev
+            sdk-channel: dev
+            sdk-index-url: https://up.unleashedflip.com/directory.json
+    name: "ufbt: Build for ${{ matrix.name }}"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,5 +45,5 @@ jobs:
       - name: Upload app artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.repository.name }}-${{ steps.build-app.outputs.suffix }}
+          name: key_copier_eu-${{ matrix.name }}-${{ steps.build-app.outputs.suffix }}
           path: ${{ steps.build-app.outputs.fap-artifacts }}

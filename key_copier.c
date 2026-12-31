@@ -222,39 +222,51 @@ static void key_copier_view_load_callback(void* context) {
                 break;
             FuriString* format_buffer = furi_string_alloc();
             FuriString* depth_buffer = furi_string_alloc();
-            if(!flipper_format_read_string(flipper_format, "Format Name", format_buffer)) break;
-            if(!flipper_format_read_string(flipper_format, "Bitting Pattern", depth_buffer)) break;
-            for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
-                if(!strcmp(furi_string_get_cstr(format_buffer), all_formats[i].format_name)) {
-                    model->format_index = (uint32_t)i;
-                    model->format = all_formats[model->format_index];
+            if(flipper_format_read_string(flipper_format, "Format Name", format_buffer) &&
+               flipper_format_read_string(flipper_format, "Bitting Pattern", depth_buffer)) {
+                for(size_t i = 0; i < COUNT_OF(all_formats); i++) {
+                    if(!strcmp(furi_string_get_cstr(format_buffer), all_formats[i].format_name)) {
+                        model->format_index = (uint32_t)i;
+                        model->format = all_formats[model->format_index];
+                        if(model->depth != NULL) {
+                            free(model->depth);
+                        }
+                        model->depth =
+                            (uint8_t*)malloc((model->format.pin_num + 1) * sizeof(uint8_t));
+                        for(int j = 0; j <= model->format.pin_num; j++) {
+                            model->depth[j] = model->format.min_depth_ind;
+                        }
+                        model->pin_slc = 1;
+                        break;
+                    }
                 }
+
+                const char* cursor = furi_string_get_cstr(depth_buffer);
+                for(int i = 0; i < model->format.pin_num; i++) {
+                    char* end_ptr;
+                    unsigned long value = strtoul(cursor, &end_ptr, 10);
+
+                    if(end_ptr == cursor || value > 255) {
+                        break;
+                    }
+
+                    model->depth[i] = (uint8_t)value;
+
+                    cursor = end_ptr;
+
+                    if(*cursor == '-') {
+                        cursor++;
+                    }
+                }
+                model->data_loaded = true;
             }
-
-            const char* cursor = furi_string_get_cstr(depth_buffer);
-
-    for(int i = 0; i < model->format.pin_num; i++) {
-    char* end_ptr;
-    unsigned long value = strtoul(cursor, &end_ptr, 10);
-
-    if(end_ptr == cursor || value > 255) {
-        break;
-    }
-
-    model->depth[i] = (uint8_t)value;
-
-    cursor = end_ptr;
-
-    if(*cursor == '-') {
-        cursor++;
-    }
-}
-            model->data_loaded = true;
+            furi_string_free(format_buffer);
+            furi_string_free(depth_buffer);
             // signal that the file was read successfully
         } while(0);
         flipper_format_free(flipper_format);
-        furi_record_close(RECORD_STORAGE);
     }
+    furi_record_close(RECORD_STORAGE);
     view_dispatcher_switch_to_view(app->view_dispatcher, KeyCopierViewSubmenu);
 }
 
@@ -325,7 +337,8 @@ if(tip_y < 0) tip_y = 0;
 
 canvas_draw_line(canvas, 0, 62, end_x, 62);
 canvas_draw_line(canvas, end_x, 62, tip_x, tip_y);
-    canvas_draw_str(canvas, 100, 10, fmt->format_name);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, fmt->format_name);
 }
 
 static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
@@ -569,11 +582,14 @@ static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
     }
 
     int elbow_px = (int)round(my_format.elbow_inch / inches_per_px);
-    canvas_draw_line(canvas, level_contour_px, 62, level_contour_px + elbow_px, 62 - elbow_px);
-    canvas_draw_line(canvas, 0, top_contour_px - 6, 0, top_contour_px);
+    int clamped_level_px = min(max(level_contour_px, 0), 127);
+    int tip_x = min(clamped_level_px + elbow_px, 127);
+    int tip_y = max(62 - (tip_x - clamped_level_px), 0);
+    canvas_draw_line(canvas, clamped_level_px, 62, tip_x, tip_y);
+    canvas_draw_line(canvas, 0, max(top_contour_px - 6, 0), 0, top_contour_px);
     if(my_format.stop == 2) {
         // Draw a line using level_contour_px if stop equals 2 elbow must be firt pin inch
-        canvas_draw_line(canvas, level_contour_px, top_contour_px, level_contour_px, 63);
+        canvas_draw_line(canvas, clamped_level_px, top_contour_px, clamped_level_px, 63);
         //  } else {
         // Otherwise, draw a default line
         //    canvas_draw_line(canvas, 0, top_contour_px, 0, 63); // too confusing but may want later
@@ -582,10 +598,11 @@ static void key_copier_view_measure_draw_callback(Canvas* canvas, void* model) {
     int slc_pin_px = (int)round(
         (my_format.first_pin_inch + (my_model->pin_slc - 1) * my_format.pin_increment_inch) /
         inches_per_px);
-    canvas_draw_icon(canvas, slc_pin_px - 2, top_contour_px - 25, &I_arrow_down);
+    canvas_draw_icon(canvas, max(slc_pin_px - 2, 0), max(top_contour_px - 25, 0), &I_arrow_down);
 
+    canvas_set_font(canvas, FontSecondary);
     furi_string_printf(buffer, "%s", my_format.format_name);
-    canvas_draw_str(canvas, 100, 10, furi_string_get_cstr(buffer));
+    canvas_draw_str_aligned(canvas, 127, 1, AlignRight, AlignTop, furi_string_get_cstr(buffer));
     furi_string_free(buffer);
 }
 
@@ -740,7 +757,7 @@ static KeyCopierApp* key_copier_app_alloc() {
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->file_path = furi_string_alloc();
     app->submenu = submenu_alloc();
-    submenu_set_header(app->submenu, "Key Copier italia v1.0");
+    submenu_set_header(app->submenu, "Key Copier EU v1.0");
     submenu_add_item(
         app->submenu,
         "Select Key Format",
@@ -814,11 +831,11 @@ static KeyCopierApp* key_copier_app_alloc() {
         0,
         128,
         64,
-        "Key Copier Italia 1.0\nAuthor: @Maranello89\n\nTo measure your key:\n\n1. Place "
-        "it on top of the screen.\n\n2. Use the contour to align your key.\n\n3. "
-        "Adjust each pin's depth until they match. It's easier if you look with "
-        "one eye closed.\n\nGithub: github.com/zinongli/KeyCopier \n\nSpecial "
-        "thanks to Derek Jamison's Skeleton App Template.");
+        "Key Copier EU 1.0\nAuthor: @noweheere\nBased on KeyCopier by\nTorron & Maranello89\n\n"
+        "To measure your key:\n\n1. Place it on top of the screen.\n\n2. Use the contour to align "
+        "your key.\n\n3. Adjust each pin's depth until they match. It's easier if you look with "
+        "one eye closed.\n\nIncludes US, CISA & DACH/EU profiles.\n\n"
+        "Github: github.com/noweheere/KeyCopier-Italia");
     view_set_previous_callback(
         widget_get_view(app->widget_about), key_copier_navigation_submenu_callback);
     view_dispatcher_add_view(

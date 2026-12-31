@@ -54,5 +54,6 @@ dkms.conf
 .DS_Store
 # Generated / local build artifacts
 dist/
+builds/
 .vscode/compile_commands.json
 .ufbt/
